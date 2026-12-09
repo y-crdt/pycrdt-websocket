@@ -11,18 +11,15 @@ from anyio import (
     TASK_STATUS_IGNORED,
     Event,
     Lock,
-    create_memory_object_stream,
     create_task_group,
 )
 from anyio.abc import TaskGroup, TaskStatus
-from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
 from pycrdt import (
     Awareness,
     Channel,
     Doc,
     Provider,
-    Subscription,
     YMessageType,
     YSyncMessageType,
     create_awareness_message,
@@ -33,8 +30,6 @@ from pycrdt import (
     read_message,
 )
 from pycrdt.store import BaseYStore
-
-from .yutils import put_updates
 
 
 class ProviderFactory(Protocol):
@@ -54,13 +49,10 @@ class YRoom:
     _start_room_lock: Lock
     _on_message: Callable[[bytes], Awaitable[bool] | bool] | None
     _on_message_error: Callable[[Exception, bytes, Channel], Awaitable[bool] | bool] | None
-    _update_send_stream: MemoryObjectSendStream
-    _update_receive_stream: MemoryObjectReceiveStream
     _task_group: TaskGroup | None = None
     _started: Event | None = None
     _stopped: Event
     __start_lock: Lock | None = None
-    _subscription: Subscription | None = None
     _awareness_subscription: str | None = None
 
     def __init__(
@@ -146,11 +138,6 @@ class YRoom:
         if value and not self.ready_event.is_set():
             self.ready_event.set()
 
-    async def _watch_ready(self):
-        await self.ready_event.wait()
-        self._subscription = self.ydoc.observe(partial(put_updates, self._update_send_stream))
-        self.ydoc_observed.set()
-
     @property
     def on_message(self) -> Callable[[bytes], Awaitable[bool] | bool] | None:
         """
@@ -194,29 +181,45 @@ class YRoom:
         """
         self._on_message_error = value
 
-    async def _broadcast_updates(self):
-        if self.ystore is not None:
-            async with self.ystore.start_lock:
-                if not self.ystore.started.is_set():
-                    await self._task_group.start(self.ystore.start)
+    async def _start_store(self, store_ready: Event) -> None:
+        assert self.ystore is not None
+        assert self._task_group is not None
+        task_group = self._task_group
+        async with self.ystore.start_lock:
+            if not self.ystore.started.is_set():
+                await task_group.start(self.ystore.start)
+        store_ready.set()
 
-        async with self._update_receive_stream:
-            async for update in self._update_receive_stream:
-                if self._task_group.cancel_scope.cancel_called:
-                    return
-                # broadcast internal ydoc's update to all clients, that includes changes from the
-                # clients and changes from the backend (out-of-band changes)
-                if self.clients:
-                    message = create_update_message(update)
-                    for client in self.clients:
-                        self.log.debug("Sending Y update to client with endpoint: %s", client.path)
-                        self._task_group.start_soon(self._send_to_client, client, message)
-                if self.ystore:
-                    try:
-                        self._task_group.start_soon(self.ystore.write, update)
-                        self.log.debug("Writing Y update to YStore")
-                    except Exception as exception:
-                        self._handle_exception(exception)
+    async def _broadcast_updates(self, store_ready: Event | None) -> None:
+        assert self._task_group is not None
+        task_group = self._task_group
+        await self.ready_event.wait()
+        async with self.ydoc.events(max_buffer_size=65536) as events:
+            try:
+                self.ydoc_observed.set()
+                if store_ready is not None:
+                    await store_ready.wait()
+                async for event in events:
+                    if task_group.cancel_scope.cancel_called:
+                        return
+                    update = event.update
+                    # broadcast internal ydoc's update to all clients, that includes changes from
+                    # the clients and changes from the backend (out-of-band changes)
+                    if self.clients:
+                        message = create_update_message(update)
+                        for client in self.clients:
+                            self.log.debug(
+                                "Sending Y update to client with endpoint: %s", client.path
+                            )
+                            task_group.start_soon(self._send_to_client, client, message)
+                    if self.ystore:
+                        try:
+                            task_group.start_soon(self.ystore.write, update)
+                            self.log.debug("Writing Y update to YStore")
+                        except Exception as exception:
+                            self._handle_exception(exception)
+            finally:
+                events.unsubscribe()
 
     async def __aenter__(self) -> YRoom:
         async with self._start_lock:
@@ -275,13 +278,12 @@ class YRoom:
         self,
         task_status: TaskStatus[None],
     ):
-        self._update_send_stream, self._update_receive_stream = create_memory_object_stream(
-            max_buffer_size=65536
-        )
         assert self._task_group is not None
         self._task_group.start_soon(self._stopped.wait)
-        self._task_group.start_soon(self._watch_ready)
-        self._task_group.start_soon(self._broadcast_updates)
+        store_ready = Event() if self.ystore is not None else None
+        self._task_group.start_soon(self._broadcast_updates, store_ready)
+        if store_ready is not None:
+            self._task_group.start_soon(self._start_store, store_ready)
         await self._task_group.start(self.awareness.start)
         self._task_group.start_soon(self._run_provider)
 
@@ -307,8 +309,6 @@ class YRoom:
         await self.awareness.stop()
         self._task_group.cancel_scope.cancel()
         self._task_group = None
-        if self._subscription is not None:
-            self.ydoc.unobserve(self._subscription)
         # Break the YRoom -> Awareness -> bound method cycle
         if self._awareness_subscription is not None:
             self.awareness.unobserve(self._awareness_subscription)

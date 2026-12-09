@@ -23,3 +23,9 @@ const wsProvider = new WebsocketProvider(
   ydoc,
   { WebSocketPolyfill: ws }
 )
+
+wsProvider.on('sync', synced => {
+  if (synced && !ymap.get('ready')) {
+    ymap.set('ready', true)
+  }
+})

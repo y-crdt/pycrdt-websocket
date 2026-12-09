@@ -42,6 +42,8 @@ def watch(ydata, key: str | None = None, timeout: float = 1.0):
 async def test_pycrdt_yjs_0(yws_server, yws_provider, yjs_client):
     ydoc, _ = yws_provider
     ydoc["map"] = ymap = Map()
+    if not ymap.get("ready"):
+        await watch(ymap, "ready", timeout=10.0).wait()
     for v_in in range(10):
         ymap["in"] = float(v_in)
         v_out = await watch(ymap, "out").wait()

@@ -5,17 +5,15 @@ from functools import partial
 from socket import socket
 
 import pytest
+from anycorn import Config, serve
 from anyio import (
     Event,
     Lock,
-    connect_tcp,
     create_memory_object_stream,
     create_task_group,
     get_cancelled_exc_class,
 )
-from httpx_ws import aconnect_ws
-from hypercorn import Config
-from sniffio import current_async_library
+from httpx2 import AsyncClient
 
 from pycrdt import Array, Doc, Provider
 from pycrdt.websocket import ASGIServer, WebsocketServer
@@ -121,16 +119,6 @@ def connected_websockets() -> tuple[ServerWebsocket, ClientWebsocket]:
     return server_websocket, client_websocket
 
 
-async def ensure_server_running(host: str, port: int) -> None:
-    while True:
-        try:
-            await connect_tcp(host, port)
-        except OSError:
-            pass
-        else:
-            break
-
-
 @asynccontextmanager
 async def create_yws_provider(
     port,
@@ -141,13 +129,15 @@ async def create_yws_provider(
     log=None,
 ):
     ydoc = Doc() if ydoc is None else ydoc
-    if websocket_provider_connect == "real_websocket":
-        server_websocket = None
-        connect = aconnect_ws(f"http://localhost:{port}/{room_name}")
-    else:
-        server_websocket, connect = connected_websockets()
     try:
-        async with connect as websocket:
+        async with AsyncExitStack() as stack:
+            if websocket_provider_connect == "real_websocket":
+                server_websocket = None
+                client = await stack.enter_async_context(AsyncClient())
+                connect = client.websocket(f"ws://localhost:{port}/{room_name}")
+            else:
+                server_websocket, connect = connected_websockets()
+            websocket = await stack.enter_async_context(connect)
             websocket_provider = Provider(ydoc, Websocket(websocket, room_name), log)
             if websocket_provider_api == "websocket_provider_start_stop":
                 websocket_provider = StartStopContextManager(websocket_provider)
@@ -169,15 +159,10 @@ async def create_yws_server(
         shutdown_event = Event()
         if websocket_server_api == "websocket_server_start_stop":
             websocket_server = StartStopContextManager(websocket_server)
-        if current_async_library() == "trio":
-            from hypercorn.trio import serve
-        else:
-            from hypercorn.asyncio import serve
         async with websocket_server as websocket_server:
-            tg.start_soon(
+            await tg.start(
                 partial(serve, app, config, shutdown_trigger=shutdown_event.wait, mode="asgi")
             )
-            await ensure_server_running("localhost", port)
             pytest.port = port
             yield port, websocket_server
             shutdown_event.set()

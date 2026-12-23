@@ -260,6 +260,19 @@ class IdleChannel:
             await self.served.wait()
 
 
+async def test_delete_room_while_serving_client():
+    client = IdleChannel("/room")
+    async with WebsocketServer() as server:
+        async with create_task_group() as tg:
+            tg.start_soon(server.serve, client)
+            await client.wait_until_served()
+            await server.delete_room(name="/room")
+            # the client leaves the deleted room
+            client.left.set()
+
+        assert server.rooms == {}
+
+
 async def test_client_joins_room_as_its_last_client_leaves():
     client1 = IdleChannel("/room")
     client2 = IdleChannel("/room")

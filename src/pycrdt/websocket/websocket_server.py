@@ -253,11 +253,21 @@ class WebsocketServer:
                                 self.started.set()
                             # wait until stopped
                             self._task_group.start_soon(self._stopped.wait)
+                            # the rooms were running in the previous task group, if any
+                            if not self._stopped.is_set():
+                                for room in self.rooms.values():
+                                    if room._interrupted:
+                                        self._task_group.start_soon(self._restart_room, room)
                         return
                     except Exception as exception:
                         self._handle_exception(exception)
             finally:
                 self._start_finished.set()
+
+    async def _restart_room(self, room: YRoom) -> None:
+        # the room may have been stopped in the meantime
+        if room._interrupted:
+            await room.start()
 
     async def stop(self) -> None:
         """Stop the WebSocket server.

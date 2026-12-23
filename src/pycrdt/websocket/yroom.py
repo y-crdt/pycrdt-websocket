@@ -62,6 +62,7 @@ class YRoom:
     __start_lock: Lock | None = None
     _subscription: Subscription | None = None
     _awareness_subscription: str | None = None
+    _interrupted: bool = False
 
     def __init__(
         self,
@@ -256,20 +257,40 @@ class YRoom:
             await self._start(task_status)
             return
 
+        interrupted = self._interrupted
         async with self._start_lock:
             if self._task_group is not None:
                 raise RuntimeError("YRoom already running")
 
-            while True:
-                try:
-                    async with create_task_group() as self._task_group:
-                        await self._start(task_status)
-                    return
-                except Exception as exception:
-                    await self.awareness.stop()
-                    self._provider_stop_event.set()
-                    self._provider_stop_event = Event()
-                    self._handle_exception(exception)
+            if interrupted and not self._interrupted:
+                # the room was stopped while waiting for the lock
+                return
+
+            try:
+                while True:
+                    try:
+                        async with create_task_group() as self._task_group:
+                            await self._start(task_status)
+                        return
+                    except Exception as exception:
+                        await self.awareness.stop()
+                        self._provider_stop_event.set()
+                        self._provider_stop_event = Event()
+                        self._handle_exception(exception)
+            finally:
+                if self._task_group is not None:
+                    # The room failed or was cancelled, instead of being stopped: allow it to be
+                    # started again.
+                    await self._interrupt()
+
+    async def _interrupt(self) -> None:
+        self._task_group = None
+        if self.awareness._task_group is not None:
+            await self.awareness.stop()
+        if self._subscription is not None:
+            self.ydoc.unobserve(self._subscription)
+            self._subscription = None
+        self._interrupted = True
 
     async def _start(
         self,
@@ -283,10 +304,14 @@ class YRoom:
         self._task_group.start_soon(self._watch_ready)
         self._task_group.start_soon(self._broadcast_updates)
         await self._task_group.start(self.awareness.start)
+        if self._task_group is None:
+            # the room was stopped in the meantime
+            return
         self._task_group.start_soon(self._run_provider)
 
         # only once the room runs, so that it can be served and stopped right away
-        if not self.started.is_set():
+        if self._interrupted or not self.started.is_set():
+            self._interrupted = False
             task_status.started()
             self.started.set()
 
@@ -301,12 +326,16 @@ class YRoom:
 
     async def stop(self) -> None:
         """Stop the room."""
-        if self._task_group is None:
+        if self._task_group is None and not self._interrupted:
             raise RuntimeError("YRoom not running")
         self._stopped.set()
-        await self.awareness.stop()
-        self._task_group.cancel_scope.cancel()
-        self._task_group = None
+        self._interrupted = False
+        if self._task_group is not None:
+            # the awareness is not started yet if the room is being restarted
+            if self.awareness._task_group is not None:
+                await self.awareness.stop()
+            self._task_group.cancel_scope.cancel()
+            self._task_group = None
         if self._subscription is not None:
             self.ydoc.unobserve(self._subscription)
         # Break the YRoom -> Awareness -> bound method cycle

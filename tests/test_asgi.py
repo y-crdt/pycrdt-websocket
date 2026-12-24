@@ -40,6 +40,24 @@ async def test_asgi_deletes_room_after_text_frame():
         assert server.rooms == {}
 
 
+async def test_asgi_on_connect_rejects_connection():
+    sent: list[dict] = []
+
+    async def receive():
+        return {"type": "websocket.connect"}
+
+    async def send(message):
+        sent.append(message)
+
+    async with WebsocketServer() as server:
+        app = ASGIServer(server, on_connect=lambda message, scope: True)
+        await app({"type": "websocket", "path": "/room"}, receive, send)
+        assert server.rooms == {}
+
+    # closing before accepting makes the ASGI server reject the handshake with HTTP 403
+    assert sent == [{"type": "websocket.close"}]
+
+
 @pytest.mark.parametrize("yws_server", [{"auto_clean_rooms": False}], indirect=True)
 @pytest.mark.parametrize("yws_providers", [2], indirect=True)
 async def test_asgi(yws_server, yws_providers):

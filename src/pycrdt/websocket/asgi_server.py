@@ -95,6 +95,7 @@ class ASGIServer:
                     if isawaitable(close):
                         close = await close
                     if close:
+                        await send({"type": "websocket.close"})
                         return
 
                 await send({"type": "websocket.accept"})

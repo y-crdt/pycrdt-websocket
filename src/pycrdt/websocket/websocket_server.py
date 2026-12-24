@@ -190,7 +190,8 @@ class WebsocketServer:
                     await room.serve(websocket)
                 finally:
                     # also when serving failed, so that the room doesn't outlive its clients
-                    if self.auto_clean_rooms and not room.clients:
+                    # (it may already have been deleted while it was serving the client)
+                    if self.auto_clean_rooms and not room.clients and room in self.rooms.values():
                         await self.delete_room(room=room)
         except Exception as exception:
             self._handle_exception(exception)

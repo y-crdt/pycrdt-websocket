@@ -1,3 +1,5 @@
+from collections.abc import Callable
+
 import pytest
 from anyio import (
     CancelScope,
@@ -7,10 +9,12 @@ from anyio import (
     move_on_after,
     sleep,
     sleep_forever,
+    wait_all_tasks_blocked,
 )
+from anyio.lowlevel import checkpoint
 from utils import create_yws_provider, create_yws_server, get_unused_tcp_port
 
-from pycrdt import Doc, Text, create_sync_message
+from pycrdt import Doc, Text, YMessageType, YSyncMessageType, create_sync_message
 from pycrdt.websocket import WebsocketServer, YRoom, exception_logger
 
 pytestmark = pytest.mark.anyio
@@ -281,3 +285,154 @@ async def test_client_joins_room_as_its_last_client_leaves():
             client3.left.set()
 
         assert server.rooms == {}
+
+
+def is_running(room: YRoom) -> bool:
+    return room._task_group is not None and not room._task_group.cancel_scope.cancel_called
+
+
+async def wait_until(condition: Callable[[], bool]) -> None:
+    with fail_after(1):
+        while not condition():  # noqa: ASYNC110
+            await sleep(0.01)
+
+
+async def test_server_restart_restarts_rooms():
+    class Client(FakeChannel):
+        def __init__(self, path: str) -> None:
+            super().__init__(path, [])
+            self.sent: list[bytes] = []
+            self.update_received = Event()
+
+        async def __anext__(self) -> bytes:
+            await sleep_forever()
+            raise StopAsyncIteration
+
+        async def send(self, message: bytes) -> None:
+            self.sent.append(message)
+            if message[:2] == bytes([YMessageType.SYNC, YSyncMessageType.SYNC_UPDATE]):
+                self.update_received.set()
+
+    async def raise_error():
+        raise RuntimeError("foo")
+
+    server = WebsocketServer(exception_handler=exception_logger)
+    client = Client("/room")
+    async with create_task_group() as tg:
+        await tg.start(server.start)
+        room = await server.get_room("/room")
+        await room.ydoc_observed.wait()
+        tg.start_soon(server.serve, client)
+        await wait_all_tasks_blocked()
+        failed_task_group = server._task_group
+
+        server._task_group.start_soon(raise_error)
+        await wait_until(lambda: server._task_group is not failed_task_group and is_running(room))
+
+        # the room still broadcasts the updates to its clients
+        assert await server.get_room("/room") is room
+        room.ydoc["text"] = Text("Hello")
+        with fail_after(1):
+            await client.update_received.wait()
+        await server.stop()
+        tg.cancel_scope.cancel()
+
+
+async def test_failed_room_does_not_stop_other_rooms():
+    async def raise_error():
+        raise RuntimeError("foo")
+
+    server = WebsocketServer(exception_handler=exception_logger)
+    async with create_task_group() as tg:
+        await tg.start(server.start)
+        # this room doesn't handle its exceptions, but the server does
+        failing_room = server.rooms["/failing"] = YRoom()
+        await server.start_room(failing_room)
+        other_room = await server.get_room("/other")
+        await wait_all_tasks_blocked()
+
+        failed_task_group = server._task_group
+        failing_room._task_group.start_soon(raise_error)
+        await wait_until(
+            lambda: (
+                server._task_group is not failed_task_group
+                and is_running(failing_room)
+                and is_running(other_room)
+            )
+        )
+
+        await server.stop()
+
+
+async def test_client_leaves_after_server_stopped():
+    client = IdleChannel("/room")
+    server = WebsocketServer()
+    async with create_task_group() as tg:
+        async with create_task_group() as server_tg:
+            await server_tg.start(server.start)
+            tg.start_soon(server.serve, client)
+            await client.wait_until_served()
+            await server.stop()
+        # the room was cancelled by the server, it can still be deleted
+        client.left.set()
+
+    assert server.rooms == {}
+
+
+async def test_stop_doesnt_restart_rooms_after_exception():
+    async def raise_error_when_cancelled():
+        try:
+            await sleep_forever()
+        finally:
+            raise RuntimeError("foo")
+
+    server = WebsocketServer(exception_handler=exception_logger)
+    async with create_task_group() as tg:
+        await tg.start(server.start)
+        room = await server.get_room("/room")
+        server._task_group.start_soon(raise_error_when_cancelled)
+        await wait_all_tasks_blocked()
+        with fail_after(1):
+            await server.stop()
+
+    assert not is_running(room)
+
+
+async def test_cancelled_room_can_be_started_again():
+    room = YRoom()
+    for _ in range(2):
+        with fail_after(1):
+            async with create_task_group() as tg:
+                await tg.start(room.start)
+                assert is_running(room)
+                tg.cancel_scope.cancel()
+        assert not is_running(room)
+
+
+async def test_delete_room_while_server_restarts():
+    error = RuntimeError("foo")
+
+    async def raise_error():
+        raise error
+
+    # delete the room at each step of the restart
+    for steps in range(30):
+        exceptions: list[Exception] = []
+
+        def exception_handler(exception, log, exceptions=exceptions):
+            exceptions.extend(exception.exceptions)
+            return True
+
+        server = WebsocketServer(exception_handler=exception_handler)
+        async with create_task_group() as tg:
+            await tg.start(server.start)
+            room = await server.get_room("/room")
+            server._task_group.start_soon(raise_error)
+            for _ in range(steps):
+                await checkpoint()
+            await server.delete_room(name="/room")
+            await wait_all_tasks_blocked()
+            assert room._task_group is None
+            assert not room._interrupted
+            await server.stop()
+        assert exceptions in ([], [error])

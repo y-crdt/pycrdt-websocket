@@ -173,6 +173,9 @@ class YjsConsumer(AsyncWebsocketConsumer):
         await self._websocket_shim.send(sync_message)
 
     async def disconnect(self, code) -> None:
+        if self.room_name is None:
+            # the connection was rejected before joining a room
+            return
         await self.channel_layer.group_discard(self.room_name, self.channel_name)
 
     async def receive(self, text_data=None, bytes_data=None):

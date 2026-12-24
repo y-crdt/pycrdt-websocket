@@ -390,6 +390,7 @@ class YRoom:
                             handled = await _handled if isawaitable(_handled) else _handled
                             if handled:
                                 continue
+                        raise
         except Exception as exception:
             self._handle_exception(exception)
         finally:

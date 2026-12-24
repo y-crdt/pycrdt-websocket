@@ -185,6 +185,56 @@ async def test_yroom_stop_releases_awareness_callback(yroom_api):
     assert awareness is not None
 
 
+class MessageChannel:
+    def __init__(self, messages: list[bytes]) -> None:
+        self.path = "room"
+        self.messages = messages
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> bytes:
+        if not self.messages:
+            raise StopAsyncIteration
+        return self.messages.pop(0)
+
+    async def send(self, message: bytes) -> None:
+        pass
+
+
+@pytest.mark.parametrize("on_message_error", [None, False, True])
+async def test_yroom_message_error(on_message_error):
+    exceptions = []
+    errors = []
+
+    def exception_handler(exception, log):
+        exceptions.append(exception)
+        return True
+
+    def message_error_handler(exception, message, channel):
+        errors.append(message)
+        return on_message_error
+
+    invalid_message = b"\x00\x09"
+    channel = MessageChannel([invalid_message, invalid_message])
+    async with YRoom(exception_handler=exception_handler) as room:
+        if on_message_error is not None:
+            room.on_message_error = message_error_handler
+        await room.serve(channel)
+        assert not room.clients
+
+    if on_message_error:
+        # the errors are handled, all messages are processed
+        assert errors == [invalid_message] * 2
+        assert exceptions == []
+    else:
+        # the first error ends the client's session
+        assert errors == ([] if on_message_error is None else [invalid_message])
+        assert len(channel.messages) == 1
+        assert len(exceptions) == 1
+        assert isinstance(exceptions[0].exceptions[0], ValueError)
+
+
 async def test_yroom_stops_right_after_starting():
     room = YRoom()
     async with create_task_group() as tg:
